@@ -3,6 +3,7 @@ package com.github.manager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -54,6 +55,10 @@ fun SkyManagerApp() {
     val scope = rememberCoroutineScope()
     var isSplitView by remember { mutableStateOf(false) }
 
+    BackHandler(enabled = drawerState.isOpen) {
+        scope.launch { drawerState.close() }
+    }
+
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         ModalNavigationDrawer(
             drawerState = drawerState,
@@ -103,6 +108,7 @@ fun SkyManagerApp() {
                 ) { padding ->
                     DualPaneScreen(
                         isSplitView = isSplitView,
+                        isDrawerOpen = drawerState.isOpen,
                         modifier = Modifier.padding(padding)
                     )
                 }
