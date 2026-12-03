@@ -2,6 +2,8 @@ package com.github.manager
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -16,6 +18,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -81,9 +86,11 @@ fun DualPaneScreen(
 
     var showNewFolderDialogFor by remember { mutableStateOf<PaneState?>(null) }
     var packageActionTarget by remember { mutableStateOf<Pair<SkyFile, PaneState>?>(null) }
+    var renameTarget by remember { mutableStateOf<Pair<SkyFile, PaneState>?>(null) }
+    var infoTarget by remember { mutableStateOf<SkyFile?>(null) }
+    var mediaViewerState by remember { mutableStateOf<Triple<File, String, MediaType>?>(null) }
 
-    // Manejo del botón / gesto Atrás de Android
-    BackHandler(enabled = !isDrawerOpen && (activePane.selectedPaths.isNotEmpty() || activePane.canNavigateUp())) {
+    BackHandler(enabled = !isDrawerOpen && mediaViewerState == null && (activePane.selectedPaths.isNotEmpty() || activePane.canNavigateUp())) {
         if (activePane.selectedPaths.isNotEmpty()) {
             activePane.selectedPaths = emptySet()
         } else {
@@ -106,17 +113,22 @@ fun DualPaneScreen(
                     Text("SKY Manager necesita acceso al almacenamiento para explorar y editar tus archivos.", style = MaterialTheme.typography.bodyMedium)
                     Spacer(Modifier.height(16.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { SkyFileSystem.requestStoragePermission(context) }) {
-                            Text("Conceder")
-                        }
-                        OutlinedButton(onClick = { hasPermission = SkyFileSystem.hasStoragePermission(context) }) {
-                            Text("Ya lo di")
-                        }
+                        Button(onClick = { SkyFileSystem.requestStoragePermission(context) }) { Text("Conceder") }
+                        OutlinedButton(onClick = { hasPermission = SkyFileSystem.hasStoragePermission(context) }) { Text("Ya lo di") }
                     }
                 }
             }
         }
         return
+    }
+
+    val openMedia: (SkyFile, MediaType) -> Unit = { skyFile, type ->
+        scope.launch {
+            val realFile = SkyFileSystem.extractEntryToCache(context, skyFile)
+            if (realFile != null && realFile.exists()) {
+                mediaViewerState = Triple(realFile, skyFile.name, type)
+            }
+        }
     }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -128,6 +140,9 @@ fun DualPaneScreen(
                 onInteract = { lastFocusedPane = paneA },
                 onCreateFolder = { showNewFolderDialogFor = paneA },
                 onAppPackageClick = { file -> packageActionTarget = file to paneA },
+                onRenameClick = { file -> renameTarget = file to paneA },
+                onInfoClick = { file -> infoTarget = file },
+                onMediaClick = openMedia,
                 modifier = Modifier.weight(1f)
             )
             HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.primaryContainer)
@@ -138,6 +153,9 @@ fun DualPaneScreen(
                 onInteract = { lastFocusedPane = paneB },
                 onCreateFolder = { showNewFolderDialogFor = paneB },
                 onAppPackageClick = { file -> packageActionTarget = file to paneB },
+                onRenameClick = { file -> renameTarget = file to paneB },
+                onInfoClick = { file -> infoTarget = file },
+                onMediaClick = openMedia,
                 modifier = Modifier.weight(1f)
             )
         } else {
@@ -162,6 +180,9 @@ fun DualPaneScreen(
                         onInteract = { lastFocusedPane = paneA },
                         onCreateFolder = { showNewFolderDialogFor = paneA },
                         onAppPackageClick = { file -> packageActionTarget = file to paneA },
+                        onRenameClick = { file -> renameTarget = file to paneA },
+                        onInfoClick = { file -> infoTarget = file },
+                        onMediaClick = openMedia,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
@@ -172,6 +193,9 @@ fun DualPaneScreen(
                         onInteract = { lastFocusedPane = paneB },
                         onCreateFolder = { showNewFolderDialogFor = paneB },
                         onAppPackageClick = { file -> packageActionTarget = file to paneB },
+                        onRenameClick = { file -> renameTarget = file to paneB },
+                        onInfoClick = { file -> infoTarget = file },
+                        onMediaClick = openMedia,
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -179,7 +203,17 @@ fun DualPaneScreen(
         }
     }
 
-    // Diálogo Instalar o Inspeccionar (APK / XAPK / APKS / APKM)
+    // Visor de Imágenes / Audio / Video
+    mediaViewerState?.let { (file, name, type) ->
+        MediaViewerDialog(
+            file = file,
+            displayName = name,
+            mediaType = type,
+            onDismiss = { mediaViewerState = null }
+        )
+    }
+
+    // Diálogo Instalar o Inspeccionar
     packageActionTarget?.let { (file, targetPane) ->
         AlertDialog(
             onDismissRequest = { packageActionTarget = null },
@@ -190,9 +224,7 @@ fun DualPaneScreen(
                 Button(onClick = {
                     packageActionTarget = null
                     scope.launch { SkyFileSystem.installPackage(context, file) }
-                }) {
-                    Text("Instalar")
-                }
+                }) { Text("Instalar") }
             },
             dismissButton = {
                 OutlinedButton(onClick = {
@@ -200,13 +232,73 @@ fun DualPaneScreen(
                     targetPane.internalPrefix = ""
                     targetPane.refresh()
                     packageActionTarget = null
-                }) {
-                    Text("Inspeccionar")
-                }
+                }) { Text("Inspeccionar") }
             }
         )
     }
 
+    // Diálogo Renombrar
+    renameTarget?.let { (file, targetPane) ->
+        var newName by remember { mutableStateOf(file.name) }
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("Renombrar") },
+            text = {
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("Nuevo nombre") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (newName.isNotBlank() && newName != file.name) {
+                        scope.launch {
+                            SkyFileSystem.renameItem(file, newName)
+                            targetPane.selectedPaths = emptySet()
+                            targetPane.refresh()
+                        }
+                    }
+                    renameTarget = null
+                }) { Text("Guardar") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("Cancelar") }
+            }
+        )
+    }
+
+    // Diálogo Propiedades / Info
+    infoTarget?.let { file ->
+        var sha256 by remember { mutableStateOf("Calculando...") }
+        LaunchedEffect(file.path) {
+            sha256 = if (!file.isDirectory && !file.isArchiveEntry) {
+                SkyFileSystem.calculateSha256(file.path)
+            } else {
+                "N/A"
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { infoTarget = null },
+            title = { Text("Propiedades", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Nombre: ${file.name}", style = MaterialTheme.typography.bodyMedium)
+                    Text("Ruta: ${file.path}", style = MaterialTheme.typography.bodySmall)
+                    if (!file.isDirectory) {
+                        Text("Tamaño: ${SkyFileSystem.formatSize(file.size)} (${file.size} bytes)", style = MaterialTheme.typography.bodySmall)
+                        Text("SHA-256:\n$sha256", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { infoTarget = null }) { Text("Cerrar") }
+            }
+        )
+    }
+
+    // Diálogo Nueva Carpeta
     showNewFolderDialogFor?.let { targetPane ->
         var folderName by remember { mutableStateOf("") }
         AlertDialog(
@@ -247,8 +339,12 @@ fun FilePaneView(
     onInteract: () -> Unit,
     onCreateFolder: () -> Unit,
     onAppPackageClick: (SkyFile) -> Unit,
+    onRenameClick: (SkyFile) -> Unit,
+    onInfoClick: (SkyFile) -> Unit,
+    onMediaClick: (SkyFile, MediaType) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(pane.currentPath, pane.archivePath, pane.internalPrefix, pane.refreshTrigger) {
@@ -275,51 +371,61 @@ fun FilePaneView(
             if (selectedItems.isNotEmpty()) {
                 Surface(tonalElevation = 6.dp) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp, horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        TextButton(
-                            enabled = otherPane.archivePath == null,
-                            onClick = {
-                                scope.launch {
-                                    SkyFileSystem.copyOrMove(selectedItems, otherPane.currentPath, move = false)
-                                    pane.selectedPaths = emptySet()
-                                    otherPane.refresh()
-                                }
-                            }
+                        BottomActionItem(
+                            icon = Icons.Default.ContentCopy,
+                            label = "Copiar",
+                            enabled = otherPane.archivePath == null
                         ) {
-                            Icon(Icons.Default.ContentCopy, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Copiar")
+                            scope.launch {
+                                SkyFileSystem.copyOrMove(selectedItems, otherPane.currentPath, move = false)
+                                pane.selectedPaths = emptySet()
+                                otherPane.refresh()
+                            }
                         }
-                        TextButton(
-                            enabled = otherPane.archivePath == null && pane.archivePath == null,
-                            onClick = {
-                                scope.launch {
-                                    SkyFileSystem.copyOrMove(selectedItems, otherPane.currentPath, move = true)
-                                    pane.selectedPaths = emptySet()
-                                    pane.refresh()
-                                    otherPane.refresh()
-                                }
-                            }
+                        BottomActionItem(
+                            icon = Icons.Default.DriveFileMove,
+                            label = "Mover",
+                            enabled = otherPane.archivePath == null && pane.archivePath == null
                         ) {
-                            Icon(Icons.Default.DriveFileMove, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Mover")
+                            scope.launch {
+                                SkyFileSystem.copyOrMove(selectedItems, otherPane.currentPath, move = true)
+                                pane.selectedPaths = emptySet()
+                                pane.refresh()
+                                otherPane.refresh()
+                            }
                         }
-                        TextButton(
-                            enabled = pane.archivePath == null,
-                            onClick = {
-                                scope.launch {
-                                    SkyFileSystem.deleteItems(selectedItems)
-                                    pane.selectedPaths = emptySet()
-                                    pane.refresh()
-                                }
+                        if (selectedItems.size == 1 && pane.archivePath == null) {
+                            BottomActionItem(
+                                icon = Icons.Default.Edit,
+                                label = "Renombrar",
+                                enabled = true
+                            ) {
+                                onRenameClick(selectedItems.first())
                             }
+                        }
+                        if (selectedItems.size == 1) {
+                            BottomActionItem(
+                                icon = Icons.Default.Info,
+                                label = "Info",
+                                enabled = true
+                            ) {
+                                onInfoClick(selectedItems.first())
+                            }
+                        }
+                        BottomActionItem(
+                            icon = Icons.Default.Delete,
+                            label = "Borrar",
+                            enabled = pane.archivePath == null
                         ) {
-                            Icon(Icons.Default.Delete, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Borrar")
+                            scope.launch {
+                                SkyFileSystem.deleteItems(selectedItems)
+                                pane.selectedPaths = emptySet()
+                                pane.refresh()
+                            }
                         }
                         IconButton(onClick = { pane.selectedPaths = emptySet() }) {
                             Icon(Icons.Default.Close, contentDescription = "Deseleccionar")
@@ -349,96 +455,4 @@ fun FilePaneView(
                         Icon(Icons.Default.Home, contentDescription = "Inicio", modifier = Modifier.size(18.dp))
                     }
                     val displayPath = if (pane.archivePath != null) {
-                        "${File(pane.archivePath!!).name}/${pane.internalPrefix}"
-                    } else {
-                        pane.currentPath.replace(SkyFileSystem.rootStoragePath, "Interno")
-                    }
-                    Text(
-                        text = "$label: $displayPath",
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f).padding(horizontal = 6.dp)
-                    )
-                    IconButton(onClick = { onInteract(); pane.refresh() }, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Recargar", modifier = Modifier.size(18.dp))
-                    }
-                }
-            }
-
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(vertical = 4.dp, horizontal = 8.dp)
-            ) {
-                items(pane.files, key = { it.path }) { file ->
-                    val isSelected = file.path in pane.selectedPaths
-                    val icon = when {
-                        file.isDirectory -> Icons.Default.Folder
-                        file.isAppPackage -> Icons.Default.Android
-                        file.isArchiveContainer -> Icons.Default.FolderZip
-                        else -> Icons.Default.InsertDriveFile
-                    }
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 2.dp)
-                            .combinedClickable(
-                                onClick = {
-                                    onInteract()
-                                    if (pane.selectedPaths.isNotEmpty()) {
-                                        pane.selectedPaths = if (isSelected) pane.selectedPaths - file.path else pane.selectedPaths + file.path
-                                    } else if (file.isDirectory) {
-                                        if (file.isArchiveEntry) {
-                                            pane.internalPrefix = file.internalPath
-                                        } else {
-                                            pane.currentPath = file.path
-                                        }
-                                        pane.refresh()
-                                    } else if (file.isAppPackage) {
-                                        onAppPackageClick(file)
-                                    } else if (file.isArchiveContainer) {
-                                        pane.archivePath = file.path
-                                        pane.internalPrefix = ""
-                                        pane.refresh()
-                                    }
-                                },
-                                onLongClick = {
-                                    onInteract()
-                                    pane.selectedPaths = if (isSelected) pane.selectedPaths - file.path else pane.selectedPaths + file.path
-                                }
-                            ),
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
-                        ),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                icon,
-                                contentDescription = null,
-                                tint = if (file.isDirectory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(file.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (!file.isDirectory) {
-                                    Text(SkyFileSystem.formatSize(file.size), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            }
-                            if (pane.selectedPaths.isNotEmpty()) {
-                                Icon(
-                                    if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
+                        "${File(pane.archivePath!!).na
