@@ -18,7 +18,14 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            // Usa la firma automática de debug para que puedas instalarlo directo
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
     compileOptions {
