@@ -7,15 +7,21 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import android.util.LruCache
 import android.widget.Toast
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 data class SkyFile(
@@ -27,22 +33,44 @@ data class SkyFile(
     val archivePath: String? = null,
     val internalPath: String = ""
 ) {
+    private val lower get() = name.lowercase()
+
     val isAppPackage: Boolean
         get() = !isDirectory && !isArchiveEntry && (
-            name.endsWith(".apk", true) ||
-            name.endsWith(".apks", true) ||
-            name.endsWith(".xapk", true) ||
-            name.endsWith(".apkm", true)
+            lower.endsWith(".apk") || lower.endsWith(".apks") ||
+            lower.endsWith(".xapk") || lower.endsWith(".apkm")
         )
 
     val isArchiveContainer: Boolean
         get() = isAppPackage || (!isDirectory && !isArchiveEntry && (
-            name.endsWith(".zip", true) ||
-            name.endsWith(".jar", true)
+            lower.endsWith(".zip") || lower.endsWith(".jar")
         ))
+
+    val isImage: Boolean
+        get() = !isDirectory && (
+            lower.endsWith(".png") || lower.endsWith(".jpg") ||
+            lower.endsWith(".jpeg") || lower.endsWith(".webp") ||
+            lower.endsWith(".gif") || lower.endsWith(".bmp")
+        )
+
+    val isAudio: Boolean
+        get() = !isDirectory && (
+            lower.endsWith(".mp3") || lower.endsWith(".wav") ||
+            lower.endsWith(".ogg") || lower.endsWith(".flac") ||
+            lower.endsWith(".m4a") || lower.endsWith(".aac")
+        )
+
+    val isVideo: Boolean
+        get() = !isDirectory && (
+            lower.endsWith(".mp4") || lower.endsWith(".mkv") ||
+            lower.endsWith(".webm") || lower.endsWith(".3gp") ||
+            lower.endsWith(".avi")
+        )
 }
 
 object SkyFileSystem {
+
+    private val apkIconCache = LruCache<String, ImageBitmap>(60)
 
     val rootStoragePath: String
         get() = Environment.getExternalStorageDirectory().absolutePath
@@ -67,6 +95,46 @@ object SkyFileSystem {
             } catch (e: Exception) {
                 context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
             }
+        }
+    }
+
+    suspend fun getApkIcon(context: Context, apkPath: String): ImageBitmap? {
+        apkIconCache.get(apkPath)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            try {
+                val pm = context.packageManager
+                val info = pm.getPackageArchiveInfo(apkPath, 0) ?: return@withContext null
+                val appInfo = info.applicationInfo ?: return@withContext null
+                appInfo.sourceDir = apkPath
+                appInfo.publicSourceDir = apkPath
+                val drawable = appInfo.loadIcon(pm)
+                val size = 96
+                val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bitmap)
+                drawable.setBounds(0, 0, size, size)
+                drawable.draw(canvas)
+                val img = bitmap.asImageBitmap()
+                apkIconCache.put(apkPath, img)
+                img
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    suspend fun extractEntryToCache(context: Context, item: SkyFile): File? = withContext(Dispatchers.IO) {
+        if (!item.isArchiveEntry || item.archivePath == null) return@withContext File(item.path)
+        try {
+            val outFile = File(context.cacheDir, "preview_${item.name.replace("/", "_")}")
+            ZipFile(File(item.archivePath)).use { zip ->
+                val entry = zip.getEntry(item.internalPath) ?: return@withContext null
+                zip.getInputStream(entry).use { input ->
+                    outFile.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
+            outFile
+        } catch (e: Exception) {
+            null
         }
     }
 
@@ -97,7 +165,6 @@ object SkyFileSystem {
                         session.fsync(out)
                     }
                 } else {
-                    // Paquetes divididos (.apks, .xapk, .apkm)
                     ZipFile(file).use { zip ->
                         val entries = zip.entries()
                         var count = 0
@@ -278,6 +345,34 @@ object SkyFileSystem {
             }
         }
         allOk
+    }
+
+    suspend fun renameItem(item: SkyFile, newName: String): Boolean = withContext(Dispatchers.IO) {
+        if (item.isArchiveEntry || newName.isBlank()) return@withContext false
+        try {
+            val src = File(item.path)
+            val dst = File(src.parentFile, newName.trim())
+            src.renameTo(dst)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun calculateSha256(filePath: String): String = withContext(Dispatchers.IO) {
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(8192)
+            File(filePath).inputStream().use { input ->
+                var read = input.read(buffer)
+                while (read > 0) {
+                    digest.update(buffer, 0, read)
+                    read = input.read(buffer)
+                }
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            "No disponible"
+        }
     }
 
     suspend fun deleteItems(items: List<SkyFile>): Boolean = withContext(Dispatchers.IO) {
