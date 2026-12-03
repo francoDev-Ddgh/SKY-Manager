@@ -1,0 +1,368 @@
+package com.github.manager
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
+import java.io.File
+
+class PaneState(initialPath: String) {
+    var currentPath by mutableStateOf(initialPath)
+    var archivePath by mutableStateOf<String?>(null)
+    var internalPrefix by mutableStateOf("")
+    var files by mutableStateOf<List<SkyFile>>(emptyList())
+    var selectedPaths by mutableStateOf<Set<String>>(emptySet())
+    var refreshTrigger by mutableIntStateOf(0)
+
+    fun refresh() { refreshTrigger++ }
+
+    fun navigateUp(): Boolean {
+        if (archivePath != null) {
+            if (internalPrefix.isEmpty()) {
+                archivePath = null
+                internalPrefix = ""
+            } else {
+                val trimmed = internalPrefix.trimEnd('/')
+                val parent = trimmed.substringBeforeLast('/', "")
+                internalPrefix = if (parent.isEmpty()) "" else "$parent/"
+            }
+            selectedPaths = emptySet()
+            refresh()
+            return true
+        }
+        val parent = File(currentPath).parentFile
+        if (parent != null && currentPath != SkyFileSystem.rootStoragePath && parent.canRead()) {
+            currentPath = parent.absolutePath
+            selectedPaths = emptySet()
+            refresh()
+            return true
+        }
+        return false
+    }
+}
+
+@Composable
+fun DualPaneScreen(
+    isSplitView: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    var hasPermission by remember { mutableStateOf(SkyFileSystem.hasStoragePermission(context)) }
+    val paneA = remember { PaneState(SkyFileSystem.rootStoragePath) }
+    val paneB = remember { PaneState(SkyFileSystem.rootStoragePath) }
+    val pagerState = rememberPagerState(pageCount = { 2 })
+    val scope = rememberCoroutineScope()
+
+    var showNewFolderDialogFor by remember { mutableStateOf<PaneState?>(null) }
+
+    LaunchedEffect(Unit) {
+        hasPermission = SkyFileSystem.hasStoragePermission(context)
+    }
+
+    if (!hasPermission) {
+        Box(modifier = modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+            Card(shape = RoundedCornerShape(24.dp)) {
+                Column(modifier = Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.height(12.dp))
+                    Text("Permiso de Archivos", style = MaterialTheme.typography.titleLarge)
+                    Spacer(Modifier.height(8.dp))
+                    Text("SKY Manager necesita acceso al almacenamiento para explorar y editar tus archivos.", style = MaterialTheme.typography.bodyMedium)
+                    Spacer(Modifier.height(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { SkyFileSystem.requestStoragePermission(context) }) {
+                            Text("Conceder")
+                        }
+                        OutlinedButton(onClick = { hasPermission = SkyFileSystem.hasStoragePermission(context) }) {
+                            Text("Ya lo di")
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    Column(modifier = modifier.fillMaxSize()) {
+        if (isSplitView) {
+            // Vista dividida Arriba / Abajo
+            FilePaneView(
+                label = "Panel A",
+                pane = paneA,
+                otherPane = paneB,
+                onCreateFolder = { showNewFolderDialogFor = paneA },
+                modifier = Modifier.weight(1f)
+            )
+            HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.primaryContainer)
+            FilePaneView(
+                label = "Panel B",
+                pane = paneB,
+                otherPane = paneA,
+                onCreateFolder = { showNewFolderDialogFor = paneB },
+                modifier = Modifier.weight(1f)
+            )
+        } else {
+            // Vista por pestañas deslizables
+            TabRow(selectedTabIndex = pagerState.currentPage) {
+                Tab(
+                    selected = pagerState.currentPage == 0,
+                    onClick = { scope.launch { pagerState.animateScrollToPage(0) } },
+                    text = { Text("Panel A") }
+                )
+                Tab(
+                    selected = pagerState.currentPage == 1,
+                    onClick = { scope.launch { pagerState.animateScrollToPage(1) } },
+                    text = { Text("Panel B") }
+                )
+            }
+            HorizontalPager(state = pagerState, modifier = Modifier.weight(1f)) { page ->
+                if (page == 0) {
+                    FilePaneView("Panel A", paneA, paneB, { showNewFolderDialogFor = paneA }, Modifier.fillMaxSize())
+                } else {
+                    FilePaneView("Panel B", paneB, paneA, { showNewFolderDialogFor = paneB }, Modifier.fillMaxSize())
+                }
+            }
+        }
+    }
+
+    showNewFolderDialogFor?.let { targetPane ->
+        var folderName by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showNewFolderDialogFor = null },
+            title = { Text("Nueva Carpeta") },
+            text = {
+                OutlinedTextField(
+                    value = folderName,
+                    onValueChange = { folderName = it },
+                    label = { Text("Nombre") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (folderName.isNotBlank()) {
+                        scope.launch {
+                            SkyFileSystem.createFolder(targetPane.currentPath, folderName)
+                            targetPane.refresh()
+                        }
+                    }
+                    showNewFolderDialogFor = null
+                }) { Text("Crear") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewFolderDialogFor = null }) { Text("Cancelar") }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun FilePaneView(
+    label: String,
+    pane: PaneState,
+    otherPane: PaneState,
+    onCreateFolder: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(pane.currentPath, pane.archivePath, pane.internalPrefix, pane.refreshTrigger) {
+        pane.files = SkyFileSystem.listFiles(pane.currentPath, pane.archivePath, pane.internalPrefix)
+    }
+
+    val selectedItems = remember(pane.files, pane.selectedPaths) {
+        pane.files.filter { it.path in pane.selectedPaths }
+    }
+
+    Scaffold(
+        modifier = modifier,
+        floatingActionButton = {
+            if (pane.archivePath == null && selectedItems.isEmpty()) {
+                SmallFloatingActionButton(onClick = onCreateFolder) {
+                    Icon(Icons.Default.CreateNewFolder, contentDescription = "Nueva carpeta")
+                }
+            }
+        },
+        bottomBar = {
+            if (selectedItems.isNotEmpty()) {
+                Surface(tonalElevation = 6.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly
+                    ) {
+                        TextButton(
+                            enabled = otherPane.archivePath == null,
+                            onClick = {
+                                scope.launch {
+                                    SkyFileSystem.copyOrMove(selectedItems, otherPane.currentPath, move = false)
+                                    pane.selectedPaths = emptySet()
+                                    otherPane.refresh()
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Default.ContentCopy, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Copiar")
+                        }
+                        TextButton(
+                            enabled = otherPane.archivePath == null && pane.archivePath == null,
+                            onClick = {
+                                scope.launch {
+                                    SkyFileSystem.copyOrMove(selectedItems, otherPane.currentPath, move = true)
+                                    pane.selectedPaths = emptySet()
+                                    pane.refresh()
+                                    otherPane.refresh()
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Default.DriveFileMove, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Mover")
+                        }
+                        TextButton(
+                            enabled = pane.archivePath == null,
+                            onClick = {
+                                scope.launch {
+                                    SkyFileSystem.deleteItems(selectedItems)
+                                    pane.selectedPaths = emptySet()
+                                    pane.refresh()
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Default.Delete, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Borrar")
+                        }
+                        IconButton(onClick = { pane.selectedPaths = emptySet() }) {
+                            Icon(Icons.Default.Close, contentDescription = "Deseleccionar")
+                        }
+                    }
+                }
+            }
+        }
+    ) { innerPadding ->
+        Column(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
+            // Barra de ruta
+            Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = { pane.navigateUp() }, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Atrás", modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = {
+                        pane.archivePath = null
+                        pane.internalPrefix = ""
+                        pane.currentPath = SkyFileSystem.rootStoragePath
+                        pane.selectedPaths = emptySet()
+                        pane.refresh()
+                    }, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Default.Home, contentDescription = "Inicio", modifier = Modifier.size(18.dp))
+                    }
+                    val displayPath = if (pane.archivePath != null) {
+                        "${File(pane.archivePath!!).name}/${pane.internalPrefix}"
+                    } else {
+                        pane.currentPath.replace(SkyFileSystem.rootStoragePath, "Interno")
+                    }
+                    Text(
+                        text = "$label: $displayPath",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(horizontal = 6.dp)
+                    )
+                    IconButton(onClick = { pane.refresh() }, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Recargar", modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(vertical = 4.dp, horizontal = 8.dp)
+            ) {
+                items(pane.files, key = { it.path }) { file ->
+                    val isSelected = file.path in pane.selectedPaths
+                    val icon = when {
+                        file.isDirectory -> Icons.Default.Folder
+                        file.name.endsWith(".apk", true) || file.name.endsWith(".apks", true) -> Icons.Default.Android
+                        file.isArchiveContainer -> Icons.Default.FolderZip
+                        else -> Icons.Default.InsertDriveFile
+                    }
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp)
+                            .combinedClickable(
+                                onClick = {
+                                    if (pane.selectedPaths.isNotEmpty()) {
+                                        pane.selectedPaths = if (isSelected) pane.selectedPaths - file.path else pane.selectedPaths + file.path
+                                    } else if (file.isDirectory) {
+                                        if (file.isArchiveEntry) {
+                                            pane.internalPrefix = file.internalPath
+                                        } else {
+                                            pane.currentPath = file.path
+                                        }
+                                        pane.refresh()
+                                    } else if (file.isArchiveContainer) {
+                                        pane.archivePath = file.path
+                                        pane.internalPrefix = ""
+                                        pane.refresh()
+                                    }
+                                },
+                                onLongClick = {
+                                    pane.selectedPaths = if (isSelected) pane.selectedPaths - file.path else pane.selectedPaths + file.path
+                                }
+                            ),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                icon,
+                                contentDescription = null,
+                                tint = if (file.isDirectory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(file.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (!file.isDirectory) {
+                                    Text(SkyFileSystem.formatSize(file.size), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                            if (pane.selectedPaths.isNotEmpty()) {
+                                Icon(
+                                    if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
