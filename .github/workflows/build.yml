@@ -23,11 +23,11 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
-      - name: Compilar APK Debug
-        run: gradle assembleDebug
+      - name: Compilar APK Release (con R8)
+        run: gradle assembleRelease
 
       - name: Subir APK compilado
         uses: actions/upload-artifact@v4
         with:
-          name: SKY-Manager-Debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: SKY-Manager-Release
+          path: app/build/outputs/apk/release/app-release.apk
