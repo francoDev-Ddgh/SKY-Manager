@@ -455,4 +455,140 @@ fun FilePaneView(
                         Icon(Icons.Default.Home, contentDescription = "Inicio", modifier = Modifier.size(18.dp))
                     }
                     val displayPath = if (pane.archivePath != null) {
-                        "${File(pane.archivePath!!).na
+                        "${File(pane.archivePath!!).name}/${pane.internalPrefix}"
+                    } else {
+                        pane.currentPath.replace(SkyFileSystem.rootStoragePath, "Interno")
+                    }
+                    Text(
+                        text = "$label: $displayPath",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(horizontal = 6.dp)
+                    )
+                    IconButton(onClick = { onInteract(); pane.refresh() }, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Recargar", modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(vertical = 4.dp, horizontal = 8.dp)
+            ) {
+                items(pane.files, key = { it.path }) { file ->
+                    val isSelected = file.path in pane.selectedPaths
+                    val isApk = !file.isDirectory && !file.isArchiveEntry && file.name.endsWith(".apk", true)
+                    val apkIcon by produceState<ImageBitmap?>(initialValue = null, key1 = file.path) {
+                        if (isApk) value = SkyFileSystem.getApkIcon(context, file.path)
+                    }
+
+                    val fallbackIcon = when {
+                        file.isDirectory -> Icons.Default.Folder
+                        file.isAppPackage -> Icons.Default.Android
+                        file.isArchiveContainer -> Icons.Default.FolderZip
+                        file.isImage -> Icons.Default.Image
+                        file.isAudio -> Icons.Default.AudioFile
+                        file.isVideo -> Icons.Default.VideoFile
+                        else -> Icons.Default.InsertDriveFile
+                    }
+
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp)
+                            .combinedClickable(
+                                onClick = {
+                                    onInteract()
+                                    if (pane.selectedPaths.isNotEmpty()) {
+                                        pane.selectedPaths = if (isSelected) pane.selectedPaths - file.path else pane.selectedPaths + file.path
+                                    } else if (file.isDirectory) {
+                                        if (file.isArchiveEntry) {
+                                            pane.internalPrefix = file.internalPath
+                                        } else {
+                                            pane.currentPath = file.path
+                                        }
+                                        pane.refresh()
+                                    } else if (file.isAppPackage) {
+                                        onAppPackageClick(file)
+                                    } else if (file.isArchiveContainer) {
+                                        pane.archivePath = file.path
+                                        pane.internalPrefix = ""
+                                        pane.refresh()
+                                    } else if (file.isImage) {
+                                        onMediaClick(file, MediaType.IMAGE)
+                                    } else if (file.isAudio) {
+                                        onMediaClick(file, MediaType.AUDIO)
+                                    } else if (file.isVideo) {
+                                        onMediaClick(file, MediaType.VIDEO)
+                                    }
+                                },
+                                onLongClick = {
+                                    onInteract()
+                                    pane.selectedPaths = if (isSelected) pane.selectedPaths - file.path else pane.selectedPaths + file.path
+                                }
+                            ),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (apkIcon != null) {
+                                Image(
+                                    bitmap = apkIcon!!,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp))
+                                )
+                            } else {
+                                Icon(
+                                    fallbackIcon,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(28.dp),
+                                    tint = if (file.isDirectory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(file.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (!file.isDirectory) {
+                                    Text(SkyFileSystem.formatSize(file.size), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                            if (pane.selectedPaths.isNotEmpty()) {
+                                Icon(
+                                    if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BottomActionItem(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val alpha = if (enabled) 1f else 0.38f
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(icon, contentDescription = label, modifier = Modifier.size(20.dp), tint = LocalContentColor.current.copy(alpha = alpha))
+        Text(label, style = MaterialTheme.typography.labelSmall, color = LocalContentColor.current.copy(alpha = alpha))
+    }
+}
