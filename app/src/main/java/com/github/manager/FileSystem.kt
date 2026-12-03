@@ -1,13 +1,18 @@
 package com.github.manager
 
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import android.widget.Toast
 import androidx.core.content.ContextCompat
-import android.content.pm.PackageManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -22,13 +27,19 @@ data class SkyFile(
     val archivePath: String? = null,
     val internalPath: String = ""
 ) {
-    val isArchiveContainer: Boolean
+    val isAppPackage: Boolean
         get() = !isDirectory && !isArchiveEntry && (
             name.endsWith(".apk", true) ||
             name.endsWith(".apks", true) ||
+            name.endsWith(".xapk", true) ||
+            name.endsWith(".apkm", true)
+        )
+
+    val isArchiveContainer: Boolean
+        get() = isAppPackage || (!isDirectory && !isArchiveEntry && (
             name.endsWith(".zip", true) ||
             name.endsWith(".jar", true)
-        )
+        ))
 }
 
 object SkyFileSystem {
@@ -55,6 +66,99 @@ object SkyFileSystem {
                 context.startActivity(intent)
             } catch (e: Exception) {
                 context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            }
+        }
+    }
+
+    suspend fun installPackage(context: Context, skyFile: SkyFile) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+            withContext(Dispatchers.Main) {
+                Toast.makeText(context, "Activa 'Instalar apps desconocidas' para SKY Manager", Toast.LENGTH_LONG).show()
+                val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            }
+            return
+        }
+
+        withContext(Dispatchers.IO) {
+            try {
+                val file = File(skyFile.path)
+                val packageInstaller = context.packageManager.packageInstaller
+                val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                val sessionId = packageInstaller.createSession(params)
+                val session = packageInstaller.openSession(sessionId)
+
+                if (skyFile.name.endsWith(".apk", true)) {
+                    session.openWrite("base.apk", 0, file.length()).use { out ->
+                        file.inputStream().use { input -> input.copyTo(out) }
+                        session.fsync(out)
+                    }
+                } else {
+                    // Paquetes divididos (.apks, .xapk, .apkm)
+                    ZipFile(file).use { zip ->
+                        val entries = zip.entries()
+                        var count = 0
+                        while (entries.hasMoreElements()) {
+                            val entry = entries.nextElement()
+                            if (!entry.isDirectory && entry.name.endsWith(".apk", true)) {
+                                val safeName = entry.name.replace("/", "_")
+                                val size = if (entry.size > 0) entry.size else -1L
+                                session.openWrite(safeName, 0, size).use { out ->
+                                    zip.getInputStream(entry).use { input -> input.copyTo(out) }
+                                    session.fsync(out)
+                                }
+                                count++
+                            }
+                        }
+                        if (count == 0) throw Exception("No se encontraron APKs dentro del paquete")
+                    }
+                }
+
+                val action = "com.github.manager.INSTALL_STATUS_${System.currentTimeMillis()}"
+                val receiver = object : BroadcastReceiver() {
+                    override fun onReceive(ctx: Context, intent: Intent) {
+                        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)
+                        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                            @Suppress("DEPRECATION")
+                            val confirmIntent = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                            if (confirmIntent != null) {
+                                confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                ctx.startActivity(confirmIntent)
+                            }
+                        } else {
+                            if (status == PackageInstaller.STATUS_SUCCESS) {
+                                Toast.makeText(ctx, "Instalación completada", Toast.LENGTH_SHORT).show()
+                            } else if (status != PackageInstaller.STATUS_FAILURE_ABORTED) {
+                                val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "Error al instalar"
+                                Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+                            }
+                            try { ctx.unregisterReceiver(this) } catch (_: Exception) {}
+                        }
+                    }
+                }
+
+                ContextCompat.registerReceiver(
+                    context,
+                    receiver,
+                    IntentFilter(action),
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+
+                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                } else {
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                }
+                val pendingIntent = PendingIntent.getBroadcast(context, sessionId, Intent(action), flags)
+                session.commit(pendingIntent.intentSender)
+                session.close()
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
