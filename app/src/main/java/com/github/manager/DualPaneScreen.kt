@@ -1,5 +1,6 @@
 package com.github.manager
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
@@ -31,6 +32,12 @@ class PaneState(initialPath: String) {
 
     fun refresh() { refreshTrigger++ }
 
+    fun canNavigateUp(): Boolean {
+        if (archivePath != null) return true
+        val parent = File(currentPath).parentFile
+        return parent != null && currentPath != SkyFileSystem.rootStoragePath && parent.canRead()
+    }
+
     fun navigateUp(): Boolean {
         if (archivePath != null) {
             if (internalPrefix.isEmpty()) {
@@ -59,6 +66,7 @@ class PaneState(initialPath: String) {
 @Composable
 fun DualPaneScreen(
     isSplitView: Boolean,
+    isDrawerOpen: Boolean,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -68,7 +76,20 @@ fun DualPaneScreen(
     val pagerState = rememberPagerState(pageCount = { 2 })
     val scope = rememberCoroutineScope()
 
+    var lastFocusedPane by remember { mutableStateOf(paneA) }
+    val activePane = if (isSplitView) lastFocusedPane else if (pagerState.currentPage == 0) paneA else paneB
+
     var showNewFolderDialogFor by remember { mutableStateOf<PaneState?>(null) }
+    var packageActionTarget by remember { mutableStateOf<Pair<SkyFile, PaneState>?>(null) }
+
+    // Manejo del botón / gesto Atrás de Android
+    BackHandler(enabled = !isDrawerOpen && (activePane.selectedPaths.isNotEmpty() || activePane.canNavigateUp())) {
+        if (activePane.selectedPaths.isNotEmpty()) {
+            activePane.selectedPaths = emptySet()
+        } else {
+            activePane.navigateUp()
+        }
+    }
 
     LaunchedEffect(Unit) {
         hasPermission = SkyFileSystem.hasStoragePermission(context)
@@ -100,12 +121,13 @@ fun DualPaneScreen(
 
     Column(modifier = modifier.fillMaxSize()) {
         if (isSplitView) {
-            // Vista dividida Arriba / Abajo
             FilePaneView(
                 label = "Panel A",
                 pane = paneA,
                 otherPane = paneB,
+                onInteract = { lastFocusedPane = paneA },
                 onCreateFolder = { showNewFolderDialogFor = paneA },
+                onAppPackageClick = { file -> packageActionTarget = file to paneA },
                 modifier = Modifier.weight(1f)
             )
             HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.primaryContainer)
@@ -113,11 +135,12 @@ fun DualPaneScreen(
                 label = "Panel B",
                 pane = paneB,
                 otherPane = paneA,
+                onInteract = { lastFocusedPane = paneB },
                 onCreateFolder = { showNewFolderDialogFor = paneB },
+                onAppPackageClick = { file -> packageActionTarget = file to paneB },
                 modifier = Modifier.weight(1f)
             )
         } else {
-            // Vista por pestañas deslizables
             TabRow(selectedTabIndex = pagerState.currentPage) {
                 Tab(
                     selected = pagerState.currentPage == 0,
@@ -132,12 +155,56 @@ fun DualPaneScreen(
             }
             HorizontalPager(state = pagerState, modifier = Modifier.weight(1f)) { page ->
                 if (page == 0) {
-                    FilePaneView("Panel A", paneA, paneB, { showNewFolderDialogFor = paneA }, Modifier.fillMaxSize())
+                    FilePaneView(
+                        label = "Panel A",
+                        pane = paneA,
+                        otherPane = paneB,
+                        onInteract = { lastFocusedPane = paneA },
+                        onCreateFolder = { showNewFolderDialogFor = paneA },
+                        onAppPackageClick = { file -> packageActionTarget = file to paneA },
+                        modifier = Modifier.fillMaxSize()
+                    )
                 } else {
-                    FilePaneView("Panel B", paneB, paneA, { showNewFolderDialogFor = paneB }, Modifier.fillMaxSize())
+                    FilePaneView(
+                        label = "Panel B",
+                        pane = paneB,
+                        otherPane = paneA,
+                        onInteract = { lastFocusedPane = paneB },
+                        onCreateFolder = { showNewFolderDialogFor = paneB },
+                        onAppPackageClick = { file -> packageActionTarget = file to paneB },
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
             }
         }
+    }
+
+    // Diálogo Instalar o Inspeccionar (APK / XAPK / APKS / APKM)
+    packageActionTarget?.let { (file, targetPane) ->
+        AlertDialog(
+            onDismissRequest = { packageActionTarget = null },
+            icon = { Icon(Icons.Default.Android, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+            title = { Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+            text = { Text("¿Qué deseas hacer con este paquete de aplicación?") },
+            confirmButton = {
+                Button(onClick = {
+                    packageActionTarget = null
+                    scope.launch { SkyFileSystem.installPackage(context, file) }
+                }) {
+                    Text("Instalar")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = {
+                    targetPane.archivePath = file.path
+                    targetPane.internalPrefix = ""
+                    targetPane.refresh()
+                    packageActionTarget = null
+                }) {
+                    Text("Inspeccionar")
+                }
+            }
+        )
     }
 
     showNewFolderDialogFor?.let { targetPane ->
@@ -177,7 +244,9 @@ fun FilePaneView(
     label: String,
     pane: PaneState,
     otherPane: PaneState,
+    onInteract: () -> Unit,
     onCreateFolder: () -> Unit,
+    onAppPackageClick: (SkyFile) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
@@ -194,7 +263,10 @@ fun FilePaneView(
         modifier = modifier,
         floatingActionButton = {
             if (pane.archivePath == null && selectedItems.isEmpty()) {
-                SmallFloatingActionButton(onClick = onCreateFolder) {
+                SmallFloatingActionButton(onClick = {
+                    onInteract()
+                    onCreateFolder()
+                }) {
                     Icon(Icons.Default.CreateNewFolder, contentDescription = "Nueva carpeta")
                 }
             }
@@ -258,16 +330,16 @@ fun FilePaneView(
         }
     ) { innerPadding ->
         Column(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
-            // Barra de ruta
             Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = { pane.navigateUp() }, modifier = Modifier.size(32.dp)) {
+                    IconButton(onClick = { onInteract(); pane.navigateUp() }, modifier = Modifier.size(32.dp)) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Atrás", modifier = Modifier.size(18.dp))
                     }
                     IconButton(onClick = {
+                        onInteract()
                         pane.archivePath = null
                         pane.internalPrefix = ""
                         pane.currentPath = SkyFileSystem.rootStoragePath
@@ -288,7 +360,7 @@ fun FilePaneView(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f).padding(horizontal = 6.dp)
                     )
-                    IconButton(onClick = { pane.refresh() }, modifier = Modifier.size(32.dp)) {
+                    IconButton(onClick = { onInteract(); pane.refresh() }, modifier = Modifier.size(32.dp)) {
                         Icon(Icons.Default.Refresh, contentDescription = "Recargar", modifier = Modifier.size(18.dp))
                     }
                 }
@@ -302,7 +374,7 @@ fun FilePaneView(
                     val isSelected = file.path in pane.selectedPaths
                     val icon = when {
                         file.isDirectory -> Icons.Default.Folder
-                        file.name.endsWith(".apk", true) || file.name.endsWith(".apks", true) -> Icons.Default.Android
+                        file.isAppPackage -> Icons.Default.Android
                         file.isArchiveContainer -> Icons.Default.FolderZip
                         else -> Icons.Default.InsertDriveFile
                     }
@@ -312,6 +384,7 @@ fun FilePaneView(
                             .padding(vertical = 2.dp)
                             .combinedClickable(
                                 onClick = {
+                                    onInteract()
                                     if (pane.selectedPaths.isNotEmpty()) {
                                         pane.selectedPaths = if (isSelected) pane.selectedPaths - file.path else pane.selectedPaths + file.path
                                     } else if (file.isDirectory) {
@@ -321,6 +394,8 @@ fun FilePaneView(
                                             pane.currentPath = file.path
                                         }
                                         pane.refresh()
+                                    } else if (file.isAppPackage) {
+                                        onAppPackageClick(file)
                                     } else if (file.isArchiveContainer) {
                                         pane.archivePath = file.path
                                         pane.internalPrefix = ""
@@ -328,6 +403,7 @@ fun FilePaneView(
                                     }
                                 },
                                 onLongClick = {
+                                    onInteract()
                                     pane.selectedPaths = if (isSelected) pane.selectedPaths - file.path else pane.selectedPaths + file.path
                                 }
                             ),
@@ -354,15 +430,4 @@ fun FilePaneView(
                             }
                             if (pane.selectedPaths.isNotEmpty()) {
                                 Icon(
-                                    if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
+       
