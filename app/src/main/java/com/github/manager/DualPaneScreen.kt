@@ -1,6 +1,11 @@
 package com.github.manager
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
@@ -24,6 +29,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -87,8 +93,13 @@ fun DualPaneScreen(
     var showNewFolderDialogFor by remember { mutableStateOf<PaneState?>(null) }
     var packageActionTarget by remember { mutableStateOf<Pair<SkyFile, PaneState>?>(null) }
     var renameTarget by remember { mutableStateOf<Pair<SkyFile, PaneState>?>(null) }
+    var deleteConfirmTarget by remember { mutableStateOf<Pair<List<SkyFile>, PaneState>?>(null) }
     var infoTarget by remember { mutableStateOf<SkyFile?>(null) }
-    var mediaViewerState by remember { mutableStateOf<Triple<File, String, MediaType>?>(null) }
+    var mediaViewerState by remember { mutableStateOf<Triple<List<File>, Int, MediaType>?>(null) }
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
 
     BackHandler(enabled = !isDrawerOpen && mediaViewerState == null && (activePane.selectedPaths.isNotEmpty() || activePane.canNavigateUp())) {
         if (activePane.selectedPaths.isNotEmpty()) {
@@ -122,57 +133,44 @@ fun DualPaneScreen(
         return
     }
 
-    val openMedia: (SkyFile, MediaType) -> Unit = { skyFile, type ->
+    val openMedia: (SkyFile, PaneState, MediaType) -> Unit = { skyFile, sourcePane, type ->
         scope.launch {
-            val realFile = SkyFileSystem.extractEntryToCache(context, skyFile)
-            if (realFile != null && realFile.exists()) {
-                mediaViewerState = Triple(realFile, skyFile.name, type)
+            if (type == MediaType.AUDIO) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+                val playlist = if (skyFile.isArchiveEntry) {
+                    listOfNotNull(SkyFileSystem.extractEntryToCache(context, skyFile))
+                } else {
+                    sourcePane.files.filter { it.isAudio }.map { File(it.path) }
+                }
+                val idx = playlist.indexOfFirst { it.absolutePath == skyFile.path }.coerceAtLeast(0)
+                if (playlist.isNotEmpty()) {
+                    AudioService.startPlaylist(context, playlist, idx)
+                    mediaViewerState = Triple(playlist, idx, MediaType.AUDIO)
+                }
+            } else {
+                val list = if (skyFile.isArchiveEntry) {
+                    listOfNotNull(SkyFileSystem.extractEntryToCache(context, skyFile))
+                } else {
+                    sourcePane.files.filter {
+                        if (type == MediaType.IMAGE) it.isImage else it.isVideo
+                    }.map { File(it.path) }
+                }
+                val idx = list.indexOfFirst { it.absolutePath == skyFile.path }.coerceAtLeast(0)
+                if (list.isNotEmpty()) {
+                    mediaViewerState = Triple(list, idx, type)
+                }
             }
         }
     }
 
     Column(modifier = modifier.fillMaxSize()) {
-        if (isSplitView) {
-            FilePaneView(
-                label = "Panel A",
-                pane = paneA,
-                otherPane = paneB,
-                onInteract = { lastFocusedPane = paneA },
-                onCreateFolder = { showNewFolderDialogFor = paneA },
-                onAppPackageClick = { file -> packageActionTarget = file to paneA },
-                onRenameClick = { file -> renameTarget = file to paneA },
-                onInfoClick = { file -> infoTarget = file },
-                onMediaClick = openMedia,
-                modifier = Modifier.weight(1f)
-            )
-            HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.primaryContainer)
-            FilePaneView(
-                label = "Panel B",
-                pane = paneB,
-                otherPane = paneA,
-                onInteract = { lastFocusedPane = paneB },
-                onCreateFolder = { showNewFolderDialogFor = paneB },
-                onAppPackageClick = { file -> packageActionTarget = file to paneB },
-                onRenameClick = { file -> renameTarget = file to paneB },
-                onInfoClick = { file -> infoTarget = file },
-                onMediaClick = openMedia,
-                modifier = Modifier.weight(1f)
-            )
-        } else {
-            TabRow(selectedTabIndex = pagerState.currentPage) {
-                Tab(
-                    selected = pagerState.currentPage == 0,
-                    onClick = { scope.launch { pagerState.animateScrollToPage(0) } },
-                    text = { Text("Panel A") }
-                )
-                Tab(
-                    selected = pagerState.currentPage == 1,
-                    onClick = { scope.launch { pagerState.animateScrollToPage(1) } },
-                    text = { Text("Panel B") }
-                )
-            }
-            HorizontalPager(state = pagerState, modifier = Modifier.weight(1f)) { page ->
-                if (page == 0) {
+        Box(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                if (isSplitView) {
                     FilePaneView(
                         label = "Panel A",
                         pane = paneA,
@@ -181,11 +179,12 @@ fun DualPaneScreen(
                         onCreateFolder = { showNewFolderDialogFor = paneA },
                         onAppPackageClick = { file -> packageActionTarget = file to paneA },
                         onRenameClick = { file -> renameTarget = file to paneA },
+                        onDeleteRequest = { items -> deleteConfirmTarget = items to paneA },
                         onInfoClick = { file -> infoTarget = file },
-                        onMediaClick = openMedia,
-                        modifier = Modifier.fillMaxSize()
+                        onMediaClick = { file, type -> openMedia(file, paneA, type) },
+                        modifier = Modifier.weight(1f)
                     )
-                } else {
+                    HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.primaryContainer)
                     FilePaneView(
                         label = "Panel B",
                         pane = paneB,
@@ -194,22 +193,137 @@ fun DualPaneScreen(
                         onCreateFolder = { showNewFolderDialogFor = paneB },
                         onAppPackageClick = { file -> packageActionTarget = file to paneB },
                         onRenameClick = { file -> renameTarget = file to paneB },
+                        onDeleteRequest = { items -> deleteConfirmTarget = items to paneB },
                         onInfoClick = { file -> infoTarget = file },
-                        onMediaClick = openMedia,
-                        modifier = Modifier.fillMaxSize()
+                        onMediaClick = { file, type -> openMedia(file, paneB, type) },
+                        modifier = Modifier.weight(1f)
                     )
+                } else {
+                    TabRow(selectedTabIndex = pagerState.currentPage) {
+                        Tab(
+                            selected = pagerState.currentPage == 0,
+                            onClick = { scope.launch { pagerState.animateScrollToPage(0) } },
+                            text = { Text("Panel A") }
+                        )
+                        Tab(
+                            selected = pagerState.currentPage == 1,
+                            onClick = { scope.launch { pagerState.animateScrollToPage(1) } },
+                            text = { Text("Panel B") }
+                        )
+                    }
+                    HorizontalPager(state = pagerState, modifier = Modifier.weight(1f)) { page ->
+                        if (page == 0) {
+                            FilePaneView(
+                                label = "Panel A",
+                                pane = paneA,
+                                otherPane = paneB,
+                                onInteract = { lastFocusedPane = paneA },
+                                onCreateFolder = { showNewFolderDialogFor = paneA },
+                                onAppPackageClick = { file -> packageActionTarget = file to paneA },
+                                onRenameClick = { file -> renameTarget = file to paneA },
+                                onDeleteRequest = { items -> deleteConfirmTarget = items to paneA },
+                                onInfoClick = { file -> infoTarget = file },
+                                onMediaClick = { file, type -> openMedia(file, paneA, type) },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            FilePaneView(
+                                label = "Panel B",
+                                pane = paneB,
+                                otherPane = paneA,
+                                onInteract = { lastFocusedPane = paneB },
+                                onCreateFolder = { showNewFolderDialogFor = paneB },
+                                onAppPackageClick = { file -> packageActionTarget = file to paneB },
+                                onRenameClick = { file -> renameTarget = file to paneB },
+                                onDeleteRequest = { items -> deleteConfirmTarget = items to paneB },
+                                onInfoClick = { file -> infoTarget = file },
+                                onMediaClick = { file, type -> openMedia(file, paneB, type) },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Mini-reproductor flotante cuando suena audio en segundo plano
+        if (AudioPlayerState.isActive && AudioPlayerState.currentFile != null) {
+            Surface(
+                tonalElevation = 8.dp,
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        mediaViewerState = Triple(
+                            AudioPlayerState.playlist,
+                            AudioPlayerState.currentIndex,
+                            MediaType.AUDIO
+                        )
+                    }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.MusicNote, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = AudioPlayerState.currentFile?.name ?: "",
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = { AudioService.sendAction(context, AudioService.ACTION_PLAY_PAUSE) }) {
+                        Icon(
+                            if (AudioPlayerState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = "Play/Pausa"
+                        )
+                    }
+                    IconButton(onClick = { AudioService.sendAction(context, AudioService.ACTION_STOP) }) {
+                        Icon(Icons.Default.Close, contentDescription = "Detener")
+                    }
                 }
             }
         }
     }
 
-    // Visor de Imágenes / Audio / Video
-    mediaViewerState?.let { (file, name, type) ->
+    // Visor Multimedia
+    mediaViewerState?.let { (files, idx, type) ->
         MediaViewerDialog(
-            file = file,
-            displayName = name,
+            files = files,
+            initialIndex = idx,
             mediaType = type,
             onDismiss = { mediaViewerState = null }
+        )
+    }
+
+    // Diálogo Confirmación de Borrado
+    deleteConfirmTarget?.let { (items, targetPane) ->
+        AlertDialog(
+            onDismissRequest = { deleteConfirmTarget = null },
+            icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("¿Eliminar ${items.size} elemento(s)?") },
+            text = {
+                val preview = if (items.size == 1) items.first().name else "${items.first().name} y ${items.size - 1} más"
+                Text("Esta acción no se puede deshacer.\n\n$preview")
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        scope.launch {
+                            SkyFileSystem.deleteItems(context, items)
+                            targetPane.selectedPaths = emptySet()
+                            targetPane.refresh()
+                        }
+                        deleteConfirmTarget = null
+                    }
+                ) { Text("Eliminar") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirmTarget = null }) { Text("Cancelar") }
+            }
         )
     }
 
@@ -255,7 +369,7 @@ fun DualPaneScreen(
                 Button(onClick = {
                     if (newName.isNotBlank() && newName != file.name) {
                         scope.launch {
-                            SkyFileSystem.renameItem(file, newName)
+                            SkyFileSystem.renameItem(context, file, newName)
                             targetPane.selectedPaths = emptySet()
                             targetPane.refresh()
                         }
@@ -269,7 +383,7 @@ fun DualPaneScreen(
         )
     }
 
-    // Diálogo Propiedades / Info
+    // Diálogo Propiedades
     infoTarget?.let { file ->
         var sha256 by remember { mutableStateOf("Calculando...") }
         LaunchedEffect(file.path) {
@@ -340,6 +454,7 @@ fun FilePaneView(
     onCreateFolder: () -> Unit,
     onAppPackageClick: (SkyFile) -> Unit,
     onRenameClick: (SkyFile) -> Unit,
+    onDeleteRequest: (List<SkyFile>) -> Unit,
     onInfoClick: (SkyFile) -> Unit,
     onMediaClick: (SkyFile, MediaType) -> Unit,
     modifier: Modifier = Modifier
@@ -381,7 +496,7 @@ fun FilePaneView(
                             enabled = otherPane.archivePath == null
                         ) {
                             scope.launch {
-                                SkyFileSystem.copyOrMove(selectedItems, otherPane.currentPath, move = false)
+                                SkyFileSystem.copyOrMove(context, selectedItems, otherPane.currentPath, move = false)
                                 pane.selectedPaths = emptySet()
                                 otherPane.refresh()
                             }
@@ -392,7 +507,7 @@ fun FilePaneView(
                             enabled = otherPane.archivePath == null && pane.archivePath == null
                         ) {
                             scope.launch {
-                                SkyFileSystem.copyOrMove(selectedItems, otherPane.currentPath, move = true)
+                                SkyFileSystem.copyOrMove(context, selectedItems, otherPane.currentPath, move = true)
                                 pane.selectedPaths = emptySet()
                                 pane.refresh()
                                 otherPane.refresh()
@@ -421,11 +536,7 @@ fun FilePaneView(
                             label = "Borrar",
                             enabled = pane.archivePath == null
                         ) {
-                            scope.launch {
-                                SkyFileSystem.deleteItems(selectedItems)
-                                pane.selectedPaths = emptySet()
-                                pane.refresh()
-                            }
+                            onDeleteRequest(selectedItems)
                         }
                         IconButton(onClick = { pane.selectedPaths = emptySet() }) {
                             Icon(Icons.Default.Close, contentDescription = "Deseleccionar")
