@@ -1,299 +1,283 @@
 package com.github.manager
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.MediaMetadata
 import android.media.MediaPlayer
-import android.net.Uri
-import android.widget.MediaController
-import android.widget.VideoView
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.os.Build
+import android.os.IBinder
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.*
 import java.io.File
 
-enum class MediaType { IMAGE, AUDIO, VIDEO }
+object AudioPlayerState {
+    var playlist by mutableStateOf<List<File>>(emptyList())
+    var currentIndex by mutableIntStateOf(0)
+    var isPlaying by mutableStateOf(false)
+    var currentPos by mutableIntStateOf(0)
+    var duration by mutableIntStateOf(0)
+    var isActive by mutableStateOf(false)
 
-@Composable
-fun MediaViewerDialog(
-    file: File,
-    displayName: String,
-    mediaType: MediaType,
-    onDismiss: () -> Unit
-) {
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = if (mediaType == MediaType.AUDIO) MaterialTheme.colorScheme.background else Color.Black
-        ) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                when (mediaType) {
-                    MediaType.IMAGE -> ImageViewerContent(file)
-                    MediaType.VIDEO -> VideoPlayerContent(file)
-                    MediaType.AUDIO -> AudioPlayerContent(file, displayName)
-                }
+    val currentFile: File?
+        get() = playlist.getOrNull(currentIndex)
+}
 
-                // Barra superior flotante
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(
-                            if (mediaType == MediaType.AUDIO) Color.Transparent
-                            else Color.Black.copy(alpha = 0.55f)
-                        )
-                        .statusBarsPadding()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = onDismiss) {
-                        Icon(
-                            Icons.Default.Close,
-                            contentDescription = "Cerrar",
-                            tint = if (mediaType == MediaType.AUDIO) MaterialTheme.colorScheme.onBackground else Color.White
-                        )
-                    }
-                    Text(
-                        text = displayName,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = if (mediaType == MediaType.AUDIO) MaterialTheme.colorScheme.onBackground else Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f).padding(end = 12.dp)
-                    )
-                }
+class AudioService : Service() {
+
+    private var mediaPlayer: MediaPlayer? = null
+    private lateinit var mediaSession: MediaSession
+    private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private var progressJob: Job? = null
+
+    companion object {
+        const val CHANNEL_ID = "sky_audio_channel"
+        const val NOTIF_ID = 1001
+        const val ACTION_PLAY_PAUSE = "com.github.manager.AUDIO_PLAY_PAUSE"
+        const val ACTION_NEXT = "com.github.manager.AUDIO_NEXT"
+        const val ACTION_PREV = "com.github.manager.AUDIO_PREV"
+        const val ACTION_STOP = "com.github.manager.AUDIO_STOP"
+        const val ACTION_SEEK = "com.github.manager.AUDIO_SEEK"
+        const val EXTRA_SEEK_POS = "seek_pos"
+
+        fun startPlaylist(context: Context, files: List<File>, startIndex: Int) {
+            AudioPlayerState.playlist = files
+            AudioPlayerState.currentIndex = startIndex.coerceIn(0, (files.size - 1).coerceAtLeast(0))
+            AudioPlayerState.isActive = true
+            val intent = Intent(context, AudioService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
             }
         }
-    }
-}
 
-@Composable
-private fun ImageViewerContent(file: File) {
-    val bitmap by produceState<Bitmap?>(initialValue = null, key1 = file.absolutePath) {
-        value = withContext(Dispatchers.IO) { decodeSampledBitmap(file.absolutePath, 2048) }
-    }
-
-    var scale by remember { mutableFloatStateOf(1f) }
-    var offsetX by remember { mutableFloatStateOf(0f) }
-    var offsetY by remember { mutableFloatStateOf(0f) }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .pointerInput(Unit) {
-                detectTapGestures(onDoubleTap = {
-                    scale = 1f
-                    offsetX = 0f
-                    offsetY = 0f
-                })
+        fun sendAction(context: Context, action: String, seekPos: Int = -1) {
+            val intent = Intent(context, AudioService::class.java).apply {
+                this.action = action
+                if (seekPos >= 0) putExtra(EXTRA_SEEK_POS, seekPos)
             }
-            .pointerInput(Unit) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    val newScale = (scale * zoom).coerceIn(1f, 6f)
-                    scale = newScale
-                    if (newScale > 1f) {
-                        offsetX += pan.x
-                        offsetY += pan.y
-                    } else {
-                        offsetX = 0f
-                        offsetY = 0f
-                    }
-                }
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        if (bitmap != null) {
-            Image(
-                bitmap = bitmap!!.asImageBitmap(),
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer(
-                        scaleX = scale,
-                        scaleY = scale,
-                        translationX = offsetX,
-                        translationY = offsetY
-                    )
-            )
-        } else {
-            CircularProgressIndicator(color = Color.White)
+            context.startService(intent)
         }
     }
-}
 
-@Composable
-private fun VideoPlayerContent(file: File) {
-    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        AndroidView(
-            modifier = Modifier.fillMaxWidth(),
-            factory = { ctx ->
-                VideoView(ctx).apply {
-                    val controller = MediaController(ctx)
-                    controller.setAnchorView(this)
-                    setMediaController(controller)
-                    setVideoURI(Uri.fromFile(file))
-                    setOnPreparedListener { mp ->
-                        mp.isLooping = false
-                        start()
-                    }
-                }
-            }
-        )
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        mediaSession = MediaSession(this, "SkyAudioSession").apply {
+            setCallback(object : MediaSession.Callback() {
+                override fun onPlay() { togglePlayPause(true) }
+                override fun onPause() { togglePlayPause(false) }
+                override fun onSkipToNext() { playNext() }
+                override fun onSkipToPrevious() { playPrevious() }
+                override fun onSeekTo(pos: Long) { seekTo(pos.toInt()) }
+                override fun onStop() { stopPlayback() }
+            })
+            isActive = true
+        }
     }
-}
 
-@Composable
-private fun AudioPlayerContent(file: File, displayName: String) {
-    var isPlaying by remember { mutableStateOf(false) }
-    var duration by remember { mutableIntStateOf(0) }
-    var currentPos by remember { mutableIntStateOf(0) }
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_PLAY_PAUSE -> togglePlayPause(!AudioPlayerState.isPlaying)
+            ACTION_NEXT -> playNext()
+            ACTION_PREV -> playPrevious()
+            ACTION_STOP -> stopPlayback()
+            ACTION_SEEK -> {
+                val pos = intent.getIntExtra(EXTRA_SEEK_POS, 0)
+                seekTo(pos)
+            }
+            else -> playCurrentTrack()
+        }
+        return START_NOT_STICKY
+    }
 
-    val mediaPlayer = remember(file.absolutePath) {
-        MediaPlayer().apply {
-            try {
+    private fun playCurrentTrack() {
+        val file = AudioPlayerState.currentFile ?: return stopPlayback()
+        try {
+            mediaPlayer?.release()
+            mediaPlayer = MediaPlayer().apply {
                 setDataSource(file.absolutePath)
                 prepare()
-                duration = this.duration.coerceAtLeast(0)
+                AudioPlayerState.duration = duration.coerceAtLeast(0)
+                AudioPlayerState.currentPos = 0
+                setOnCompletionListener { playNext() }
                 start()
-                isPlaying = true
-            } catch (e: Exception) {
-                e.printStackTrace()
+            }
+            AudioPlayerState.isPlaying = true
+            AudioPlayerState.isActive = true
+            startProgressUpdater()
+            updateNotificationAndSession()
+        } catch (e: Exception) {
+            e.printStackTrace()
+            AudioPlayerState.isPlaying = false
+            updateNotificationAndSession()
+        }
+    }
+
+    private fun togglePlayPause(play: Boolean) {
+        val mp = mediaPlayer ?: return
+        try {
+            if (play && !mp.isPlaying) {
+                mp.start()
+                AudioPlayerState.isPlaying = true
+                startProgressUpdater()
+            } else if (!play && mp.isPlaying) {
+                mp.pause()
+                AudioPlayerState.isPlaying = false
+                progressJob?.cancel()
+            }
+            updateNotificationAndSession()
+        } catch (_: Exception) {}
+    }
+
+    private fun playNext() {
+        val list = AudioPlayerState.playlist
+        if (list.isEmpty()) return
+        AudioPlayerState.currentIndex = (AudioPlayerState.currentIndex + 1) % list.size
+        playCurrentTrack()
+    }
+
+    private fun playPrevious() {
+        val list = AudioPlayerState.playlist
+        if (list.isEmpty()) return
+        AudioPlayerState.currentIndex = if (AudioPlayerState.currentIndex > 0) {
+            AudioPlayerState.currentIndex - 1
+        } else {
+            list.size - 1
+        }
+        playCurrentTrack()
+    }
+
+    private fun seekTo(pos: Int) {
+        try {
+            mediaPlayer?.seekTo(pos)
+            AudioPlayerState.currentPos = pos
+            updateNotificationAndSession()
+        } catch (_: Exception) {}
+    }
+
+    private fun stopPlayback() {
+        progressJob?.cancel()
+        try {
+            mediaPlayer?.stop()
+            mediaPlayer?.release()
+        } catch (_: Exception) {}
+        mediaPlayer = null
+        AudioPlayerState.isPlaying = false
+        AudioPlayerState.isActive = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun startProgressUpdater() {
+        progressJob?.cancel()
+        progressJob = serviceScope.launch {
+            while (AudioPlayerState.isPlaying) {
+                try {
+                    AudioPlayerState.currentPos = mediaPlayer?.currentPosition ?: 0
+                } catch (_: Exception) {}
+                delay(300)
             }
         }
     }
 
-    DisposableEffect(mediaPlayer) {
-        mediaPlayer.setOnCompletionListener {
-            isPlaying = false
-            currentPos = 0
-        }
-        onDispose {
-            try {
-                if (mediaPlayer.isPlaying) mediaPlayer.stop()
-                mediaPlayer.release()
-            } catch (_: Exception) {}
-        }
-    }
+    private fun updateNotificationAndSession() {
+        val title = AudioPlayerState.currentFile?.name ?: "Audio"
+        val state = if (AudioPlayerState.isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
 
-    LaunchedEffect(isPlaying) {
-        while (isPlaying) {
-            try {
-                currentPos = mediaPlayer.currentPosition
-            } catch (_: Exception) {}
-            delay(250)
-        }
-    }
-
-    Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        Card(
-            shape = RoundedCornerShape(28.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.size(96.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            Icons.Default.MusicNote,
-                            contentDescription = null,
-                            modifier = Modifier.size(48.dp),
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                    }
-                }
-                Spacer(Modifier.height(16.dp))
-                Text(
-                    text = displayName,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+        mediaSession.setMetadata(
+            MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, "SKY Manager")
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, AudioPlayerState.duration.toLong())
+                .build()
+        )
+        mediaSession.setPlaybackState(
+            PlaybackState.Builder()
+                .setActions(
+                    PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                    PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+                    PlaybackState.ACTION_SEEK_TO or PlaybackState.ACTION_STOP
                 )
-                Spacer(Modifier.height(20.dp))
-                Slider(
-                    value = if (duration > 0) currentPos.toFloat() else 0f,
-                    valueRange = 0f..(duration.coerceAtLeast(1).toFloat()),
-                    onValueChange = { pos ->
-                        currentPos = pos.toInt()
-                        mediaPlayer.seekTo(currentPos)
-                    }
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(formatMillis(currentPos), style = MaterialTheme.typography.labelSmall)
-                    Text(formatMillis(duration), style = MaterialTheme.typography.labelSmall)
-                }
-                Spacer(Modifier.height(16.dp))
-                FloatingActionButton(
-                    onClick = {
-                        if (isPlaying) {
-                            mediaPlayer.pause()
-                            isPlaying = false
-                        } else {
-                            mediaPlayer.start()
-                            isPlaying = true
-                        }
-                    }
-                ) {
-                    Icon(
-                        if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (isPlaying) "Pausar" else "Reproducir"
-                    )
-                }
-            }
+                .setState(state, AudioPlayerState.currentPos.toLong(), 1f)
+                .build()
+        )
+
+        val openAppIntent = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val prevPending = actionPendingIntent(ACTION_PREV, 1)
+        val playPausePending = actionPendingIntent(ACTION_PLAY_PAUSE, 2)
+        val nextPending = actionPendingIntent(ACTION_NEXT, 3)
+        val stopPending = actionPendingIntent(ACTION_STOP, 4)
+
+        val playPauseIcon = if (AudioPlayerState.isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+        val playPauseLabel = if (AudioPlayerState.isPlaying) "Pausar" else "Reproducir"
+
+        val notification = Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle(title)
+            .setContentText("SKY Manager • ${AudioPlayerState.currentIndex + 1}/${AudioPlayerState.playlist.size.coerceAtLeast(1)}")
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentIntent(openAppIntent)
+            .setOngoing(AudioPlayerState.isPlaying)
+            .addAction(Notification.Action.Builder(android.R.drawable.ic_media_previous, "Anterior", prevPending).build())
+            .addAction(Notification.Action.Builder(playPauseIcon, playPauseLabel, playPausePending).build())
+            .addAction(Notification.Action.Builder(android.R.drawable.ic_media_next, "Siguiente", nextPending).build())
+            .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel, "Cerrar", stopPending).build())
+            .setStyle(
+                Notification.MediaStyle()
+                    .setMediaSession(mediaSession.sessionToken)
+                    .setShowActionsInCompactView(0, 1, 2)
+            )
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        } else {
+            startForeground(NOTIF_ID, notification)
         }
     }
-}
 
-private fun decodeSampledBitmap(path: String, maxDim: Int): Bitmap? {
-    return try {
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(path, opts)
-        var sampleSize = 1
-        while (opts.outWidth / sampleSize > maxDim || opts.outHeight / sampleSize > maxDim) {
-            sampleSize *= 2
-        }
-        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        BitmapFactory.decodeFile(path, decodeOpts)
-    } catch (e: Exception) {
-        null
+    private fun actionPendingIntent(action: String, reqCode: Int): PendingIntent {
+        val intent = Intent(this, AudioService::class.java).apply { this.action = action }
+        return PendingIntent.getService(
+            this, reqCode, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
     }
-}
 
-private fun formatMillis(ms: Int): String {
-    val totalSec = (ms / 1000).coerceAtLeast(0)
-    val min = totalSec / 60
-    val sec = totalSec % 60
-    return String.format("%02d:%02d", min, sec)
+    private fun createNotificationChannel() {
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Reproductor de Audio",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Controles de reproducción en segundo plano"
+        }
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+    }
+
+    override fun onDestroy() {
+        progressJob?.cancel()
+        serviceScope.cancel()
+        mediaPlayer?.release()
+        mediaSession.release()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
 }
