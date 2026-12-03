@@ -430,4 +430,15 @@ fun FilePaneView(
                             }
                             if (pane.selectedPaths.isNotEmpty()) {
                                 Icon(
-       
+                                    if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
